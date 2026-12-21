@@ -1,0 +1,35 @@
+--- reader_decode_all.cpp
++++ reader_decode_all.cpp
+@@ -302,6 +302,24 @@
+         cb_page_table.reserve_back(num_pages_to_read);
+         // Read page table from DRAM
+         if constexpr (!is_page_table_sharded) {
++#ifdef INKLING_LIVE_PAGE_TABLE
++            static_assert(block_size_t == 2 && capacity_t == 0 && !spec_multi_pos && sliding_window_size == 0);
++            // Each global-attention worker references only the logical block IDs for its assigned chunks.
++            // Preserve offsets within the stick so stock K/V addressing and reduction order stay identical.
++            const uint32_t first_page = k_chunk_start * Sk_chunk_t_dynamic / block_size_t;
++            const uint32_t after_page = (k_chunk_end * Sk_chunk_t_dynamic + block_size_t - 1) / block_size_t;
++            const uint32_t begin = (first_page * sizeof(uint32_t)) & ~uint32_t{63};
++            const uint32_t rounded_end = (after_page * sizeof(uint32_t) + 63u) & ~uint32_t{63};
++            const uint32_t end = rounded_end < page_table_page_size ? rounded_end : page_table_page_size;
++            const auto table = TensorAccessor(page_table_args, page_table_addr, page_table_page_size);
++            const uint32_t destination = cb_page_table.get_write_ptr();
++            if (begin < end) {
++                noc_async_read(table.get_noc_addr(cur_batch / q_heads_parallel_factor, begin),
++                               destination + begin, end - begin);
++                noc_async_read_barrier();
++            }
++            page_table_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(destination);
++#else
+             page_table_ptr = read_page_table_for_batch(
+                 noc,
+                 cb_id_page_table,
+@@ -309,6 +327,7 @@
+                 page_table_args,
+                 page_table_addr,
+                 page_table_page_size);
++#endif
+             page_table_ptr_u32 = page_table_ptr;
+         } else {  // Read page table from dynamically allocated L1 buffer
+             page_table_cb_wr_ptr =

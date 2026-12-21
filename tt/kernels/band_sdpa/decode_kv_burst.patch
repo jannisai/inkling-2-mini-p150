@@ -1,0 +1,34 @@
+--- reader_decode_all.cpp
++++ reader_decode_all.cpp
+@@ -227,6 +227,13 @@
+     constexpr uint32_t mask_tile_bytes = get_tile_size(cb_mask_in);
+     constexpr uint32_t attention_sink_tile_bytes = get_tile_size(cb_attention_sink);
+     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
++    // Bound outstanding K/V tile reads independently of Q and mask traffic.
++#ifdef INKLING_KV_READ_BURST
++    constexpr uint32_t kv_barrier_threshold = INKLING_KV_READ_BURST;
++    static_assert(kv_barrier_threshold == 8 || kv_barrier_threshold == 16 || kv_barrier_threshold == 32);
++#else
++    constexpr uint32_t kv_barrier_threshold = barrier_threshold;
++#endif
+     uint32_t barrier_count = 0;
+ 
+     // Read Q entirely - always read into cb_q_in
+@@ -364,7 +371,7 @@
+                     num_kv_heads,
+                     block_size_t,
+                     k_tile_bytes,
+-                    barrier_threshold,
++                    kv_barrier_threshold,
+                     is_page_table_sharded,
+                     use_k_mcast,
+                     capacity_t>(
+@@ -414,7 +421,7 @@
+                     num_kv_heads,
+                     block_size_t,
+                     v_tile_bytes,
+-                    barrier_threshold,
++                    kv_barrier_threshold,
+                     is_page_table_sharded,
+                     reuse_k,
+                     capacity_t>(

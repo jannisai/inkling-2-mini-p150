@@ -1,0 +1,31 @@
+--- reader.cpp
++++ reader.cpp
+@@ -424,4 +424,9 @@
+             const uint32_t q_row_tile_count = q_row_end_tile - q_row_start_tile;
+             uint32_t q_read_tile_id = q_tile_shape.id_of(nb, nq, read_offset + q_row_start_tile, 0);
++#ifdef INK_PARENT_ARG
++            // The descriptor spans a 4K window in an 8K buffer. Only the physical page changes.
++            static_assert(B == 1);
++            q_read_tile_id += (get_common_arg_val<uint32_t>(INK_PARENT_ARG) + nq * INK_PARENT_GAP) * DHt;
++#endif
+
+             // Q read is deferred into the K loop (k_chunk==0) for subblock interleaving.
+--- prompt_writer.cpp
++++ prompt_writer.cpp
+@@ -11,6 +11,6 @@
+ #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+-#include "dataflow_common.hpp"
+-#include "windowed_mask_gen.hpp"
++#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/dataflow_common.hpp"
++#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/windowed_mask_gen.hpp"
+
+ void kernel_main() {
+@@ -237,4 +237,7 @@
+             } else {
+                 out_tile_id = out_tile_shape.id_of(nb, nq, write_offset + out_row_start_tile, 0);
++                // Use the same parent stride as the reader, preserving the native head-major layout.
++                static_assert(B == 1 && !out_concat_heads);
++                out_tile_id += (get_common_arg_val<uint32_t>(INK_PARENT_ARG) + nq * INK_PARENT_GAP) * vDHt;
+             }
+             if constexpr (use_streaming_compute) {

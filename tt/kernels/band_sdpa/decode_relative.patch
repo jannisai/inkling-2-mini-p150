@@ -1,0 +1,56 @@
+--- reader_decode_all.cpp
++++ reader_decode_all.cpp
+@@ -114,6 +114,9 @@
+ 
+     // Get cur_pos
+     constexpr uint32_t cur_pos_base = St * 32 - 1;
++#ifdef INKLING_RELATIVE_EXTENT_TILES
++    int32_t first_relative_tile = 0;
++#endif
+     uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
+                                       // case we set cur_pos to the last position
+     {  // Inkling supplies a live position and its own per-head mask.
+@@ -176,6 +179,9 @@
+         }
+         // Match stock SDPA on the shortest complete page table. The explicit mask
+         // still suppresses future rows in the last 64-token page.
++#ifdef INKLING_RELATIVE_EXTENT_TILES
++        first_relative_tile = static_cast<int32_t>(cur_pos / 32) - INKLING_RELATIVE_EXTENT_TILES;
++#endif
+         cur_pos = (cur_pos / 64) * 64 + 63;
+     }
+ 
+@@ -354,8 +360,33 @@
+                     k_mcast_params);
+ 
+                 if constexpr (use_attention_mask) {
++#ifdef INKLING_RELATIVE_EXTENT_TILES
++                    static_assert(PNHt == 1 && mask_tile_bytes == 2048 && is_paged_attention);
++                    CircularBuffer mask_chunk(cb_mask_in);
++                    mask_chunk.reserve_back(mask_chunk_tiles);
++                    uint32_t target = mask_chunk.get_write_ptr();
++                    for (uint32_t col = 0; col < Sk_chunk_t_dynamic; ++col, target += mask_tile_bytes) {
++                        const int32_t local = static_cast<int32_t>(mask_start_tile_id + col) - first_relative_tile;
++                        if (local < 0) {
++                            for (uint32_t offset = 0; offset < mask_tile_bytes; offset += MEM_ZEROS_SIZE) {
++                                const uint32_t remaining = mask_tile_bytes - offset;
++                                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), target + offset,
++                                               remaining < MEM_ZEROS_SIZE ? remaining : MEM_ZEROS_SIZE);
++                            }
++                        } else {
++                            // The tile immediately after the live tile is wholly future for every head.
++                            const uint32_t page = local <= INKLING_RELATIVE_EXTENT_TILES
++                                ? local : INKLING_RELATIVE_EXTENT_TILES + 1;
++                            noc.async_read(mask_reader, CoreLocalMem<uint32_t>(target), mask_tile_bytes, {.page_id=page}, {});
++                        }
++                    }
++                    noc.async_read_barrier();
++                    mask_chunk.push_back(mask_chunk_tiles);
++                    mask_start_tile_id += Sk_chunk_t_dynamic;
++#else
+                     mask_start_tile_id = read_mask_chunk<cb_mask_in, mask_tile_bytes, barrier_threshold, PNHt>(
+                         PSt, Sk_chunk_t_dynamic, mask_chunk_tiles, mask_start_tile_id, mask_reader);
++#endif
+                 }
+                 // Read V chunk - either from DRAM or from K's L1 buffer (transpose) when reuse_k is true
+                 read_v<

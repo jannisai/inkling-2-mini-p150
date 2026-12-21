@@ -1,0 +1,34 @@
+Inkling-2-Mini on Tenstorrent P150
+Copyright (c) 2026 jannisai
+
+The project's original source is released under the MIT license at the
+repository root. Preserve the licenses of upstream components. Files
+carrying their own license identifiers follow those identifiers. The full
+Apache License 2.0 is included in licenses/Apache-2.0.txt.
+
+Tenstorrent
+  Dockerfile pins the TT inference server base image. During the build we
+  modify the TTNN attention kernels, one Blackhole TT-LLK matrix multiply
+  header, and the vLLM TT plugin's scheduler selector. The source changes
+  are in tt/kernels/band_sdpa/, tt/kernels/bh_phase.py and Dockerfile.
+  The original notices and licenses are under licenses/tt-metal/ and
+  licenses/vllm-tt-plugin/. The base image retains its own notices.
+  https://github.com/tenstorrent/tt-metal
+  https://github.com/tenstorrent/vllm-tt-plugin
+
+Thinking Machines Lab
+  model_dir/ contains the Inkling-2-Mini weight index, generation and
+  tokenizer metadata, an adapted text configuration, and a modified chat
+  template with direct response handling. See release/revision for the
+  source revision. These assets retain their Apache-2.0 license.
+  The model weights and tokenizer are distributed separately. Check the
+  publisher's model card and terms before downloading.
+  https://huggingface.co/thinkingmachines/Inkling-2-Mini
+  https://thinkingmachines.ai/model-acceptable-use-policy/
+
+Kernel design references
+  tt/kernels/SOURCE_NOTES.md records prior work that informed six kernel
+  files. Those files retain their existing Apache-2.0 identifiers.
+
+This independent port is not an official release by Thinking Machines Lab,
+Tenstorrent or the vLLM project.

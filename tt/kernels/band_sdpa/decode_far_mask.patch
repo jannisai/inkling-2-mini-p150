@@ -1,0 +1,95 @@
+--- reader_decode_all.cpp
++++ reader_decode_all.cpp
+@@ -362,26 +362,29 @@
+                 if constexpr (use_attention_mask) {
+ #ifdef INKLING_RELATIVE_EXTENT_TILES
+                     static_assert(PNHt == 1 && mask_tile_bytes == 2048 && is_paged_attention);
+-                    CircularBuffer mask_chunk(cb_mask_in);
+-                    mask_chunk.reserve_back(mask_chunk_tiles);
+-                    uint32_t target = mask_chunk.get_write_ptr();
+-                    for (uint32_t col = 0; col < Sk_chunk_t_dynamic; ++col, target += mask_tile_bytes) {
+-                        const int32_t local = static_cast<int32_t>(mask_start_tile_id + col) - first_relative_tile;
+-                        if (local < 0) {
+-                            for (uint32_t offset = 0; offset < mask_tile_bytes; offset += MEM_ZEROS_SIZE) {
+-                                const uint32_t remaining = mask_tile_bytes - offset;
+-                                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), target + offset,
+-                                               remaining < MEM_ZEROS_SIZE ? remaining : MEM_ZEROS_SIZE);
++                    static_assert(INKLING_RELATIVE_EXTENT_TILES == 32);
++                    if (static_cast<int32_t>((k_chunk + 1) * Sk_chunk_t_dynamic) > first_relative_tile) {
++                        CircularBuffer mask_chunk(cb_mask_in);
++                        mask_chunk.reserve_back(mask_chunk_tiles);
++                        uint32_t target = mask_chunk.get_write_ptr();
++                        for (uint32_t col = 0; col < Sk_chunk_t_dynamic; ++col, target += mask_tile_bytes) {
++                            const int32_t local = static_cast<int32_t>(mask_start_tile_id + col) - first_relative_tile;
++                            if (local < 0) {
++                                for (uint32_t offset = 0; offset < mask_tile_bytes; offset += MEM_ZEROS_SIZE) {
++                                    const uint32_t remaining = mask_tile_bytes - offset;
++                                    noc_async_read(get_noc_addr(MEM_ZEROS_BASE), target + offset,
++                                                   remaining < MEM_ZEROS_SIZE ? remaining : MEM_ZEROS_SIZE);
++                                }
++                            } else {
++                                // The tile immediately after the live tile is wholly future for every head.
++                                const uint32_t page = local <= INKLING_RELATIVE_EXTENT_TILES
++                                    ? local : INKLING_RELATIVE_EXTENT_TILES + 1;
++                                noc.async_read(mask_reader, CoreLocalMem<uint32_t>(target), mask_tile_bytes, {.page_id=page}, {});
+                             }
+-                        } else {
+-                            // The tile immediately after the live tile is wholly future for every head.
+-                            const uint32_t page = local <= INKLING_RELATIVE_EXTENT_TILES
+-                                ? local : INKLING_RELATIVE_EXTENT_TILES + 1;
+-                            noc.async_read(mask_reader, CoreLocalMem<uint32_t>(target), mask_tile_bytes, {.page_id=page}, {});
+                         }
++                        noc.async_read_barrier();
++                        mask_chunk.push_back(mask_chunk_tiles);
+                     }
+-                    noc.async_read_barrier();
+-                    mask_chunk.push_back(mask_chunk_tiles);
+                     mask_start_tile_id += Sk_chunk_t_dynamic;
+ #else
+                     mask_start_tile_id = read_mask_chunk<cb_mask_in, mask_tile_bytes, barrier_threshold, PNHt>(
+--- sdpa_flash_decode.cpp
++++ sdpa_flash_decode.cpp
+@@ -162,6 +162,9 @@
+     // Spec mode: smallest of THIS batch row's Tg candidate bounds. Any chunk whose last
+     // covered position is past it needs the per-row-tile mask (see the mask predicate in the
+     // chunk loop).
++    // This experimental binary is paired with the compact 1024-position mask reader.
++    static_assert(use_attention_mask && !is_causal && !spec_multi_pos && sliding_window_size == 0);
++    int32_t first_relative_tile = 0;
+     uint32_t spec_pos_min = 0;
+     {  // Inkling supplies a live position and its own per-head mask.
+         // using UINT32_MAX as a flag to indicate that cur_pos is not provided as a list
+@@ -189,6 +192,7 @@
+         }
+         // Match stock SDPA on the shortest complete page table. The explicit mask
+         // still suppresses future rows in the last 64-token page.
++        first_relative_tile = static_cast<int32_t>(cur_pos / 32) - 32;
+         cur_pos = (cur_pos / 64) * 64 + 63;
+     }
+ 
+@@ -386,6 +390,7 @@
+             // chunk" the way the legacy single-bound mask is. The writer generates one mask
+             // block per chunk that satisfies the identical predicate, in the same ascending
+             // chunk order.
++            const bool chunk_has_bias = static_cast<int32_t>((k_chunk + 1) * Sk_chunk_t_dynamic) > first_relative_tile;
+             const bool spec_chunk_needs_mask =
+                 spec_multi_pos && (k_chunk * k_chunk_size_dynamic + k_chunk_size_dynamic - 1) > spec_pos_min;
+ 
+@@ -402,7 +407,7 @@
+             // (and, with it, the fused-mask matmul path in spec mode) when there is no window.
+             bool add_sliding_window_mask_fusion =
+                 sliding_window_size > 0 && k_chunk == window_start_chunk && window_start_unaligned > 0;
+-            bool add_mask_fusion = add_causal_mask_fusion || use_attention_mask || add_sliding_window_mask_fusion;
++            bool add_mask_fusion = add_causal_mask_fusion || chunk_has_bias || add_sliding_window_mask_fusion;
+ #else
+                 bool add_mask_fusion = false;
+                 bool add_sliding_window_mask_fusion = false;
+@@ -456,7 +461,7 @@
+                             add_block_inplace<false>(cb_qk_im, cb_mask_in, qk_chunk_tiles_dynamic);
+                         }
+                     } else {
+-                        if constexpr (use_attention_mask) {
++                        if (chunk_has_bias) {
+                             reconfig_data_format(cb_qk_im, cb_mask_in);
+                             add_block_inplace<true>(cb_qk_im, cb_mask_in, qk_chunk_tiles_dynamic);
+                         }

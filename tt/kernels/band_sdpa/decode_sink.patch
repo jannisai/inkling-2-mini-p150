@@ -1,0 +1,28 @@
+--- reader_decode_all.cpp
++++ reader_decode_all.cpp
+@@ -262,10 +262,25 @@
+                 attention_sink_reader,
+                 CoreLocalMem<uint32_t>(attention_sink_write_ptr),
++#ifdef INKLING_WIDE_PARTIALS
++                2048,  // The source tensor is BF16. The compute kernel consumes FP32 statistics.
++#else
+                 attention_sink_tile_bytes,
++#endif
+                 {.page_id = tile},
+                 {});
+             attention_sink_write_ptr += attention_sink_tile_bytes;
+         }
+         noc.async_read_barrier();
++#ifdef INKLING_WIDE_PARTIALS
++        static_assert(attention_sink_tile_bytes == 4096);
++        invalidate_l1_cache();
++        for (uint32_t tile = 0; tile < PNHt; ++tile) {
++            const uint32_t address = cb_sink.get_write_ptr() + tile * attention_sink_tile_bytes;
++            auto* bf16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address);
++            auto* fp32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
++            for (uint32_t i = 1024; i > 0; --i)
++                fp32[i - 1] = static_cast<uint32_t>(bf16[i - 1]) << 16;
++        }
++#endif
+         cb_sink.push_back(PNHt);
+     }
