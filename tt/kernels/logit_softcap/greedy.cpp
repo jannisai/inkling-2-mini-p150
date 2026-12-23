@@ -59,6 +59,9 @@ void kernel_main() {
 
 #ifdef DRAFT_MARGIN
     uint32_t runner = 0;
+#ifdef DRAFT_PAIR
+    uint32_t runner_index = 0;
+#endif
 #endif
     uint32_t best_key = 0, best_index = 0;                  // every value's key is above 0
     for (uint32_t job = get_arg_val<uint32_t>(0); job < get_arg_val<uint32_t>(1); ++job) {
@@ -79,12 +82,20 @@ void kernel_main() {
                 if (key > best_key) {
 #ifdef DRAFT_MARGIN
                     runner = best_key;
+#ifdef DRAFT_PAIR
+                    runner_index = best_index;
+#endif
 #endif
                     best_key = key;
                     best_index = first + c;
                 }
 #ifdef DRAFT_MARGIN
-                else if (key > runner) runner = key;
+                else if (key > runner) {
+                    runner = key;
+#ifdef DRAFT_PAIR
+                    runner_index = first + c;
+#endif
+                }
 #endif
             }
         }
@@ -98,6 +109,9 @@ void kernel_main() {
     mine[1] = best_index;
 #ifdef DRAFT_MARGIN
     mine[2] = runner;
+#ifdef DRAFT_PAIR
+    mine[3] = runner_index;
+#endif
 #endif
     const uint32_t leader_x = get_arg_val<uint32_t>(3), leader_y = get_arg_val<uint32_t>(4);
     if (worker != 0) {
@@ -113,6 +127,9 @@ void kernel_main() {
     noc_semaphore_set(arrived, 0);                          // for the next launch
 #ifdef DRAFT_MARGIN
     uint32_t second = 0;
+#ifdef DRAFT_PAIR
+    uint32_t alternative = 0;
+#endif
     invalidate_l1_cache();
 #endif
     uint32_t key = 0, token = 0;
@@ -121,13 +138,26 @@ void kernel_main() {
         if (slot[0] > key) {
 #ifdef DRAFT_MARGIN
             second = key;
+#ifdef DRAFT_PAIR
+            alternative = token;
+#endif
 #endif
             key = slot[0];
             token = slot[1];
         }
 #ifdef DRAFT_MARGIN
-        else if (slot[0] > second) second = slot[0];
-        if (slot[2] > second) second = slot[2];
+        else if (slot[0] > second) {
+            second = slot[0];
+#ifdef DRAFT_PAIR
+            alternative = slot[1];
+#endif
+        }
+        if (slot[2] > second) {
+            second = slot[2];
+#ifdef DRAFT_PAIR
+            alternative = slot[3];
+#endif
+        }
 #endif
     }
 
@@ -141,9 +171,26 @@ void kernel_main() {
     // and the caller. The target never sees a shortlist-relative token.
     constexpr auto map_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto map = TensorAccessor(map_args, get_arg_val<uint32_t>(7), 64);
+#ifdef DRAFT_PAIR
+    if (alternative / 16 != token / 16) {
+        noc_async_read(map.get_noc_addr(alternative / 16), io, 64);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        alternative = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(io)[alternative & 15];
+        noc_async_read(map.get_noc_addr(token / 16), io, 64);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+    } else {
+        noc_async_read(map.get_noc_addr(token / 16), io, 64);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        alternative = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(io)[alternative & 15];
+    }
+#else
     noc_async_read(map.get_noc_addr(token / 16), io, 64);
     noc_async_read_barrier();
     invalidate_l1_cache();
+#endif
     token = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(io)[token & 15];
 #endif
 #else
@@ -166,6 +213,9 @@ void kernel_main() {
     // Restore float bits only for finite softcapped values.
     words[1] = (key >> 31) ? (key ^ 0x80000000u) : ~key;
     words[2] = (second >> 31) ? (second ^ 0x80000000u) : ~second;
+#ifdef DRAFT_PAIR
+    words[3] = alternative;
+#endif
 #endif
 #ifdef ROW_IDS
     noc_async_write(io, out.get_noc_addr(row), 64);

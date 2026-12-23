@@ -81,7 +81,14 @@ def attention(attn, xq, xk, xv, bundle, rows, cache_heads_first):
         pages = kc.shape[0]
         tile = attn.block_size
         for cache, current in ((kc, k), (vc, v)):
-            value = ttnn.typecast(ttnn.unsqueeze(current, 0), cache.dtype)
+            source = ttnn.unsqueeze(current, 0)
+            method = os.getenv("INKLING_KV_ROUND", "stock")
+            if cache.dtype == ttnn.bfloat4_b and method != "stock":
+                from .roundkv import pack_global
+                value = pack_global(source, method)
+            else:
+                value = ttnn.typecast(source, cache.dtype)
+            del source
             ttnn.experimental.paged_fill_cache(cache, value, rows.band_global_pages, batch_idx=0)
         recycle_from = 4096 if os.getenv("INKLING_TRIM_PROMPT_ROWS") == "1" else 8192
         if size >= recycle_from and os.getenv("INKLING_PROMPT_RECYCLE") == "1":
@@ -319,6 +326,10 @@ def attention(attn, xq, xk, xv, bundle, rows, cache_heads_first):
                 from .page_map import bind_page_map
 
                 bind_page_map(desc, rows.global_page_map, zero_page=attn.max_num_blocks, physical_pages=pages)
+                if prior >= 16384 and os.getenv("INKLING_PREFILL_SUM_BLOCKS", "0") != "0":
+                    from .segment import add_segment
+
+                    add_segment(desc, qtile, int(os.environ["INKLING_PREFILL_SUM_BLOCKS"]))
                 tensors.append(rows.global_page_map)
             ttnn.generic_op(tensors, desc)
             # The tensor list retains this SRAM allocation until it is

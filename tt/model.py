@@ -95,16 +95,23 @@ class InklingModel:
                                           dtype=head_formats[head_format], layout=ttnn.TILE_LAYOUT, memory_config=dram)
         self.softcap = cfg.final_logit_softcapping
         self.vocab_order = None
+        self.sample_lookup = None
+        raw_target = os.getenv("INKLING_SAMPLE_RAW", "")
+        def note_target(values):
+            from .target_words import Lookup
+            self.sample_lookup = Lookup(values.float().numpy(), V)
         if self.vocab_strips is not None and os.getenv("INKLING_VOCAB_WINNER") == "1":
             from .kernels.vocab_layout import MixedHead
             from .kernels.vocab_order import device_order
 
             if not isinstance(self.vocab_strips, MixedHead):
-                self.vocab_order = device_order(mesh_device, self.softcap)
+                self.vocab_order = device_order(mesh_device, self.softcap, note_target if raw_target else None)
                 if self.vocab_order is None:
                     print("[vocabulary] keeping the separate softcap for this score order", flush=True)
         self.D = D
         self.V = V
+        if raw_target and (self.sample_lookup is None or self.vocab_order is None):
+            raise ValueError("The chosen sample mode requires a calibrated full BFP8 head")
         self._prefill_ctx = {}
 
     @classmethod
@@ -112,16 +119,23 @@ class InklingModel:
         """Build from the original NVFP4 checkpoint through the self-contained torch loader (bit-exact with HF).
         Layers are dequantized and built one at a time to bound host memory."""
         from .weights import InklingCheckpoint
+        from .bfp4_pack import active_pack
         ck = InklingCheckpoint(model_dir, keymap_json, unpadded_vocab_size=args.vocab_size)
         shared = ck.shared_state_dict()
         holder = {}
+        pack = active_pack()
 
         def loader(L):
             if L not in holder:
-                for lL, sd in ck.iter_layer_state_dicts([L]):
+                for lL, sd in ck.iter_layer_state_dicts([L], include_experts=pack is None):
                     holder[lL] = {k[len(f"layers.{lL}."):]: v for k, v in sd.items()}
+                    if pack is not None:
+                        holder[lL]["mlp._bfp4_layer"] = (pack, lL)
             return holder.pop(L)
-        return cls(args, mesh_device, shared, tensor_cache_path, layer_loader=loader)
+        model = cls(args, mesh_device, shared, tensor_cache_path, layer_loader=loader)
+        if pack is not None:
+            pack.complete()
+        return model
 
     # ---- caches ------------------------------------------------------------------------------------
     def allocate_kv_cache(self, block_size=None, max_num_blocks=None):
@@ -484,7 +498,7 @@ class InklingModel:
         eps = self.layers[self.args.loop_start].q_gate.eps
         return normalize_many(list(rows), [_rownorm_unweighted(rows[0], eps)] * len(rows), ttnn.float32), eps
 
-    def _token_ids(self, h, greedy_rows):
+    def _token_ids(self, h, greedy_rows, *, exclude=None):
         """Choose the first maximum. Leave scores for sampling and prefill untouched."""
         from .kernels.vocab_order import eligible
 
@@ -493,7 +507,14 @@ class InklingModel:
             from .kernels.vocabulary import project
 
             x = ttnn.typecast(h, ttnn.bfloat16)
-            return project(x, self.vocab_strips, self.V, self.ck, select=self.vocab_order)
+            if self.sample_lookup is not None:
+                if exclude is not None:
+                    raise RuntimeError("Raw target path requires unrestricted candidate rows")
+                from .kernels.vocabulary import project_words
+                return project_words(x, self.vocab_strips, self.V, self.ck)
+            return project(x, self.vocab_strips, self.V, self.ck, select=self.vocab_order, exclude=exclude)
+        if exclude is not None:
+            raise ValueError("This scoring path cannot apply a repetition guard")
         return greedy_rows(self._unembed(h), self.softcap)
 
     def _unembed(self, h, config=None):

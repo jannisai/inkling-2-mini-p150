@@ -1,0 +1,109 @@
+--- stream.hpp
++++ stream.hpp
+@@ -1394,7 +1394,8 @@
+     // Tile offset of this call's Q chunk from the front of cb_q_in. Non-zero only for head-serial
+     // ring passes, where cb_q_in holds one resident Q chunk per pass and is popped once at the end.
+     const uint32_t q_base_tiles = 0,
+-    const bool zero_user_mask = false) {
++    const bool zero_user_mask = false,
++    const bool ink_retain_max = false) {
+     // Callers guarantee active_Sk is evenly divisible by actual_sbw (via largest_factor_le).
+     const uint32_t kt_num_full_subblocks = active_Sk / actual_sbw;
+     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
+@@ -1604,7 +1605,7 @@
+                 cur.max,
+                 prev.max,
+                 q_subblock,
+-                !is_first_iter /*do_eltwise_max*/,
++                (!is_first_iter || ink_retain_max) /*do_eltwise_max*/,
+                 qkt_subblock_h,
+                 active_Sk,
+                 reduce_trigger,
+@@ -2193,6 +2194,14 @@
+         }
+ 
+         const uint32_t ink_origin=get_common_arg_val<uint32_t>(INK_OFFSET_ARG)+INK_DUMMY_TILES+((local_q_start+q)%q_num_chunks)*Sq_chunk_t;
++        bool ink_restart = false;
++#ifdef INK_SEGMENT_K
++        static_assert(INK_SEGMENT_K > 1 && vDHt == 4 && INK_WINDOW == 0);
++        // Persist the completed prefix until the next group is ready. Carry
++        // the running maximum across groups, but start a new (O, L) pair.
++        AccumulatorHalf ink_history = {INK_HISTORY_SUM, INK_HISTORY_MAX, INK_HISTORY_OUT};
++        bool ink_held = false;
++#endif
+         auto call_step = [&](auto profiling_tag,
+                              bool is_last,
+                              bool is_first,
+@@ -2260,7 +2269,7 @@
+                 lw_mask.sliding_leading_tile_idx,
+                 lw_mask.sliding_trailing_next_tile_idx,
+                 apply_sliding_window, 0, 0, {}, 0,
+-                ink_zero_mask(ink_origin, k_start_tile, Sk_chunk_t));
++                ink_zero_mask(ink_origin, k_start_tile, Sk_chunk_t), ink_restart);
+         };
+ 
+         const uint32_t ink_end=(ink_origin+Sq_chunk_t+Sk_chunk_t-1)/Sk_chunk_t;
+@@ -2329,10 +2338,13 @@
+                 chunk_reduce_trigger = false;
+             }
+ 
++#ifdef INK_SEGMENT_K
++            ink_restart = !is_first && !is_last && (k_chunk % INK_SEGMENT_K == 0);
++#endif
+             call_step(
+                 std::false_type{},
+                 is_last,
+-                is_first,
++                is_first || ink_restart,
+                 chunk_active_Sk,
+                 chunk_reduce_trigger,
+                 chunk_sbw,
+@@ -2342,9 +2354,47 @@
+                 apply_partial_mask ? lw_mask.global_n_partial_tile_idx : 0u,
+                 apply_sliding_mask);
+ 
++#ifdef INK_SEGMENT_K
++            if (ink_restart) {
++                // Save all three old CBs. cur.max already includes their maximum.
++                std::swap(ink_history, prev);
++                ink_held = true;
++            }
++            if (ink_held && ((k_chunk + 1) % INK_SEGMENT_K == 0 || k_chunk + 2 == k_loop_end)) {
++                // Join before the final key block so the regular finalizer
++                // still normalizes once, with its normal sink and causal mask.
++                // Each statistics and output CB is exactly one Q chunk deep.
++                // Reopen the completed local sum and numerator at the same
++                // addresses, add the old pair in the new scale, then republish.
++                CircularBuffer(cur.out).wait_front(Sq_chunk_t * vDHt);
++                CircularBuffer(cur.sum).wait_front(Sq_chunk_t);
++                CircularBuffer(cur.out).pop_front(Sq_chunk_t * vDHt);
++                CircularBuffer(cur.sum).pop_front(Sq_chunk_t);
++                CircularBuffer(cur.out).reserve_back(Sq_chunk_t * vDHt);
++                CircularBuffer(cur.sum).reserve_back(Sq_chunk_t);
++                for (uint32_t t = 0; t < Sq_chunk_t; ++t) {
++                    CircularBuffer(cb_exp_max_diff).reserve_back(1);
++                    sub_exp_first_col_blocks<false, scale_fp32>(
++                        ink_history.max, cur.max, cb_exp_max_diff, t, 1);
++                    CircularBuffer(cb_exp_max_diff).push_back(1);
++                    PACK((llk_pack_reconfig_l1_acc(1)));
++                    salad_correct_fused<1, vDHt, compute_kernel_lib::DEST_AUTO_LIMIT>(
++                        ink_history.out, ink_history.sum, cb_exp_max_diff,
++                        cur.out, cur.sum, 0, t, t);
++                    PACK((llk_pack_reconfig_l1_acc(0)));
++                    CircularBuffer(cb_exp_max_diff).pop_front(1);
++                    CircularBuffer(ink_history.out).pop_front(vDHt);
++                }
++                CircularBuffer(cur.sum).push_back(Sq_chunk_t);
++                CircularBuffer(cur.out).push_back(Sq_chunk_t * vDHt);
++                sdpa_cb_pop_front_out_of_line(ink_history.sum, Sq_chunk_t);
++                sdpa_cb_pop_front_out_of_line(ink_history.max, Sq_chunk_t);
++                ink_held = false;
++            }
++#endif
+             // Post-iteration cleanup
+             // prev.out and cb_exp_max_diff are already popped row-by-row inside salad_correct_row.
+-            if (!is_first) {
++            if (!is_first && !ink_restart) {
+                 sdpa_cb_pop_front_out_of_line(prev.max, Sq_chunk_t);
+                 sdpa_cb_pop_front_out_of_line(prev.sum, Sq_chunk_t);
+             }

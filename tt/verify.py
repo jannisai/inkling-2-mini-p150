@@ -26,7 +26,7 @@ class Verifier:
         self.before = self.history.allocate()
         self.row_io = row_transfers(model)
 
-    def evaluate(self, inputs, *, greedy=False, split_taps=False):
+    def evaluate(self, inputs, *, greedy=False, split_taps=False, exclude=None):
         """Return logits and draft features for the anchor and its live proposal inputs."""
         from .kernels.offer_width import history_width
         limit = history_width() if self.history.compact else 3
@@ -43,7 +43,7 @@ class Verifier:
                                   split_taps=split_taps)
         if greedy:
             from .kernels.logit_softcap import greedy_rows
-            return self.model._token_ids(hidden, greedy_rows), taps
+            return self.model._token_ids(hidden, greedy_rows, exclude=exclude), taps
         return self.model._head(hidden), taps
 
     def commit(self, evaluated, keep):

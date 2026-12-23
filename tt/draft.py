@@ -1,4 +1,4 @@
-"""Greedy DSpark proposals from the original draft and vocabulary projection."""
+"""Greedy DSpark proposals with an optional load-time calibration of the draft head."""
 import json
 import os
 from pathlib import Path
@@ -80,7 +80,16 @@ class Draft:
                 head = head[:target.V].index_select(0, ids)
                 self.token_map = ttnn.from_torch(ids.int().reshape(-1, 16), device=self.device,
                                                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-            if vocab < target.V:
+            calibration = os.getenv("INKLING_DRAFT_CALIBRATION")
+            if calibration:
+                if self.token_map is None or tail:
+                    raise ValueError("DSpark calibration requires a fixed ranked shortlist")
+                from .draft_calibration import calibrated_heads
+                proposal, head, extra = calibrated_heads(calibration, self.ranking, head, ids)
+                print("[inkling] loaded rank-32 DSpark correction for 32768 draft tokens", flush=True)
+                self.proposal_head = self._upload(proposal.T[None, None], ttnn.bfloat8_b)
+                del proposal
+            elif vocab < target.V:
                 # Shortlists restrict only the speculation. Verification always
                 # considers the entire target vocabulary, including special IDs.
                 self.proposal_head = self._upload(head[:vocab].T[None, None], ttnn.bfloat8_b)
@@ -90,6 +99,8 @@ class Draft:
                 w=head[i:min(i+2048,vocab)].float()
                 folded[i:i+len(w)] = (w@projection).bfloat16()
                 intercept = w@bias
+                if calibration:
+                    intercept += extra[i:i+len(w)]
                 offset[i:i+len(w)] = intercept.bfloat16()
         self.corr_w = self._matrix(folded)
         self.corr_bias = self._row(offset,ttnn.float32)

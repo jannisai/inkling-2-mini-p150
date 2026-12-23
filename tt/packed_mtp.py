@@ -126,6 +126,24 @@ class PackedMTP:
         self.taps = [_zeros(self.device, self.batch*self.width, 2304, ttnn.float32) for _ in range(4)]
         from .kernels.verify_inputs import PackedVerifierInputs
         self.packed_inputs = PackedVerifierInputs.for_model(self.model, self.inputs)
+        self.repeat = None
+        guard = int(os.getenv("INKLING_REPEAT_GUARD", "0"))
+        if guard:
+            from .repeat_policy import RepeatHistory
+            if (self.pages is None or self.packed_inputs is None or self.width != 2 or not self.match
+                    or self.model.vocab_order is None or os.getenv("INKLING_VOCAB_WINNER") != "1"):
+                raise ValueError("Repeat guard requires pooled, packed greedy verification with a suffix index")
+            mode = os.getenv("INKLING_REPEAT_MODE", "fixed")
+            if mode == "adaptive":
+                from .token_recovery import AdaptiveHistory
+                policy = AdaptiveHistory
+            elif mode == "fixed":
+                policy = RepeatHistory
+            else:
+                raise ValueError("Unknown repetition policy")
+            self.repeat = [policy(guard) for _ in self.slots]
+            print(f"[inkling] generated-token repeat mode is {mode}", flush=True)
+            print(f"[inkling] generated-token repeat guard active, n={guard}", flush=True)
         self.solo = None
         self.wire_width = self.width
         self.long_counts = ()
@@ -183,6 +201,8 @@ class PackedMTP:
             else:
                 # During a synthetic warm-up there may be no public prompt.
                 self.matches[i] = None
+        if self.repeat is not None:
+            self.repeat[i].reset()
         self.draft.prefill(i, taps, count, start)
         return logits
 
@@ -203,6 +223,13 @@ class PackedMTP:
             raise ValueError("Expected complete verification blocks for all slots")
         if self.pages is not None:
             live = self._bind_pages(maps)
+            forbidden = None
+            if self.repeat is not None and maps is not None:
+                forbidden = []
+                for i, row in enumerate(ids):
+                    n = min(live[i], len(row))
+                    forbidden.extend(self.repeat[i].preview(row[:n]))
+                    forbidden.extend([()] * (len(row) - n))
             values = [(token, pos+j, pos+j if n else j)
                       for pos, row, n in zip(self.draft.lengths, ids, live)
                       for j, token in enumerate(row)]
@@ -210,7 +237,7 @@ class PackedMTP:
                 lines = host.verify_rows([item[0] for item in values])
                 values = [(i, offset, position) for i, (_, offset, position) in zip(lines, values, strict=True)]
             if self.packed_inputs is not None:
-                self.packed_inputs.submit(values)
+                self.packed_inputs.submit(values, forbidden)
             else:
                 for (token, offset, position), target in zip(values, self.inputs):
                     parts = self.model.prepare_decode_inputs_host(
@@ -251,7 +278,8 @@ class PackedMTP:
             layers = [slot for slot in self.slots[lo:hi] for _ in range(self.width)]
             taps = []
             hidden = grouped_body(layers, block, taps=taps, row_io=self.row_io, spans=spans)
-            result.append(self.model._token_ids(hidden, greedy_rows))
+            exclude = None if self.repeat is None else (self.packed_inputs.control, lo * self.width)
+            result.append(self.model._token_ids(hidden, greedy_rows, exclude=exclude))
             if len(taps) != 4:
                 raise ValueError("Missing target taps")
             features.append(taps)
@@ -328,6 +356,8 @@ class PackedMTP:
             draft_swap.swap(self.draft, src, dst)
             # The next observe() replaces all per-step inputs, snapshots
             # and taps. The draft metadata gets rebuilt on advance().
+            if self.repeat is not None:
+                self.repeat[src], self.repeat[dst] = self.repeat[dst], self.repeat[src]
             for values in (self.draft.lengths, self.matches, rows):
                 values[src], values[dst] = values[dst], values[src]
 
@@ -409,6 +439,10 @@ class PackedMTP:
         if self.pending or len(ids) != self.batch:
             raise ValueError("Expected one candidate list per physical slot after commit")
         self.live = list(map(len, ids))
+        raw = getattr(self.model, "sample_lookup", None) is not None
+        if raw:
+            from .target_words import ingest
+            self.sample_rows = {}
         if getattr(self, "match", 0):
             self.evaluating_ids = [tuple(row) for row in ids]
         solo = getattr(self, "solo", None)
@@ -432,7 +466,11 @@ class PackedMTP:
                     copy_host_to_device(self._inputs(self.draft.lengths[i]+j, token), block[j])
                 tokens, features = v.evaluate(block, greedy=True)
                 self.tail.append(features)
-                result.append(ttnn.to_torch(tokens)[:, 0].long().tolist())
+                if raw:
+                    ids_out = ingest(self, [ttnn.to_torch(tokens)], i, len(row))
+                    result.append(ids_out[:, 0].tolist())
+                else:
+                    result.append(ttnn.to_torch(tokens)[:, 0].long().tolist())
             self.pending = True
             return result
         if self.traced and not self.traces:
@@ -470,7 +508,10 @@ class PackedMTP:
             print(f"[packed] long verification at {count} slots", flush=True)
         result = self._run(tag, lambda: self._verify(count))
         self.pending = True
-        rows = torch.cat([ttnn.to_torch(x)[:, 0].long() for x in result], dim=0)
+        if raw:
+            rows = ingest(self, [ttnn.to_torch(x) for x in result], 0, self.width)[:, 0]
+        else:
+            rows = torch.cat([ttnn.to_torch(x)[:, 0].long() for x in result], dim=0)
         result = rows.reshape(count, self.width).tolist() + [[] for _ in range(self.batch-count)]
         if extended:
             # Other requests joined between proposing and verifying. Rewind
@@ -481,6 +522,7 @@ class PackedMTP:
         return result
 
     def advance(self, keeps, anchors, *, active=None):
+        self.paired_offer = None
         if len(keeps) != self.batch or len(anchors) != self.batch:
             raise ValueError("Missing slot acceptance information")
         target_only = (getattr(self, "single_target", False) and active is not None
@@ -491,6 +533,8 @@ class PackedMTP:
                 raise ValueError("Invalid accepted prefix")
             if getattr(self, "match", 0):
                 for i, keep in enumerate(keeps):
+                    if keep and self.repeat is not None:
+                        self.repeat[i].extend(self.evaluating_ids[i][:keep])
                     if keep and self.matches[i] is not None:
                         self.matches[i].extend(self.evaluating_ids[i][:keep])
                 self.evaluating_ids = ()

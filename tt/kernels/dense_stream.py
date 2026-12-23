@@ -565,8 +565,13 @@ class AttentionStream:
         strips = dict(zip(_PARTS, (lambda q, kv, o: (q, kv, kv, o))(*stream_strips())))
         sources, made, sets = dict(q=bundle, k=k, v=v, out=out), {}, {}
 
+        from ..bfp4_pack import active_pack
+        pack = active_pack()
+
         def make(part, fmt):
             key = (part, fmt)
+            if pack is not None and key not in made and fmt == "bfp4" and part in ("q", "k", "v"):
+                made[key] = pack.projection(layer_num, part, strips[part], sources[part], device)
             if key not in made:
                 names = dict(q="qb", k="k", v="v", out="o")
                 file = cache(f"stream_{names[part]}_s{strips[part]}_{fmt}") if cache is not None else None

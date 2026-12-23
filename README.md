@@ -6,58 +6,23 @@ The server supports tool calling through vLLM's OpenAI-compatible API. It uses c
 
 ## Performance
 
-On one 32 GB P150a with vLLM 0.26.0 and DSpark, the default text profile returned the first token in **1.053 seconds** for an 8K prompt.
+[**LocalMaxxing matrix · 23 December 2026**](https://www.localmaxxing.com/en/inference-benchmarks/cmxzjd344004gmj018xq5lgz1) · [All measurements and commands](BENCHMARK.md) · [CSV](benchmarks/p150-2026-12-23.csv)
 
-| Phase | Context | Clients | Throughput (tok/s) |
+One P150a running vLLM 0.26.0 reached **7,626 input tokens/s** at 8K. With a short prompt it generated **96.7 tokens/s** for one client and **327.6 tokens/s** across 16 clients.
+
+| Prompt | Prefill, 1 client | Decode, 1 client | Decode, 16 clients combined |
 | --- | ---: | ---: | ---: |
-| Prefill | 8K | 1 | **7,774** |
-| Prefill | 128K | 1 | **5,661** |
-| Decode | 4K | 1 | **90.7** |
-| Decode | 82 tokens | 16 | **450.0** |
-| Decode | 4K | 16 | **335.4** |
-| Decode | 1,016K | 1 | **30.3** |
+| 82 tokens | — | 96.7 | 327.6 |
+| 4K | 4,122 | 87.6 | 300.0 |
+| 8K | 7,626 | — | — |
+| 16K | 6,427 | 85.0 | 276.5 |
+| 56K | 6,200 | 80.1 | 224.1 |
+| 128K | 5,536 | 71.3 | Over capacity |
+| 1,016K | — | 31.8 | Over capacity |
 
-[View the full benchmark on LocalMaxxing](https://www.localmaxxing.com/en/inference-benchmarks/cmxxitnf200flmn01z7gnfbud)
+All rates are tokens per second. A dash means the test omitted that measurement. The longest request had 1,020,508 input tokens and took 545 seconds to the first token. Decode measures a separate 30-second window. All 45 measured decode cells passed the benchmark's loop check with the repetition guard off. Another 20 combinations exceeded the shared token budget.
 
-Prefill measures input tokens per second. Decode measures total output tokens per second across all clients over a 30-second window.
-
-With 16 clients sending the same 82-token prompt, the median client received **27.9 tok/s**. With **16 different chat prompts**, the server delivered **287.9** and **291.4 tok/s combined** in two separate 30-second tests with reasoning disabled and normal stopping enabled.
-
-<details>
-<summary>Full results and test conditions</summary>
-
-On 21 December 2026, the benchmark retained **40 of 45** decode measurements. It discarded five for repeated output, marked *Looped*. A dash marks the 20 combinations that exceeded the shared cache budget.
-
-| Context | Prefill | Decode (1 client) | 2 clients | 4 clients | 8 clients | 16 clients |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Short |  | Looped | Looped | 257.8 † | 368.2 | 450.0 |
-| 4K | 4,124 | 90.7 | 127.2 | 198.4 | 273.1 | 335.4 |
-| 8K | 7,774 |  |  |  |  |  |
-| 16K | 6,426 | 87.8 | 123.3 | 173.9 | 235.5 | 303.2 |
-| 32K | 6,385 | Looped | 125.4 † | 168.3 | 219.3 | 266.0 |
-| 56K | 6,566 | 80.5 | 110.0 | 152.3 | 196.9 | 229.6 |
-| 64K | 6,374 | 74.7 | 106.5 | 148.3 | 185.9 | — |
-| 120K | 5,675 | 71.8 | 95.2 | 127.1 | 156.7 | — |
-| 128K | 5,661 | Looped | 105.9 † | 123.2 | — | — |
-| 248K |  | 82.4 † | 72.6 | 88.6 | — | — |
-| 256K |  | Looped | 84.0 † | — | — | — |
-| 504K |  | 48.3 | 50.7 | — | — | — |
-| 512K |  | 43.6 | — | — | — | — |
-| 1,016K |  | 30.3 | — | — | — | — |
-
-Prefill uses one client. Each decode column gives total tok/s for the indicated number of clients. Blank cells were outside the test grid. The benchmark flagged possible repetition (†) but retained those rates.
-
-Context sizes are targets. The 1,016K test used 1,020,509 input tokens. The client measures prefill by dividing the number of uncached input tokens by time to first token. Sustained decode starts once all clients are generating and includes reasoning tokens.
-
-**Separate document check**
-
-Across 36 documents from 2K to 32K tokens, median single-client decode was **69.1 tok/s**. The model accepted 22.9% of the tokens DSpark proposed. The first line of every response contained all three requested codes in order. Each response reached the 384-token limit. We scored only the first line.
-
-**Repetition check**
-
-The short and 32K prompts still looped when we allowed normal stopping. With `reasoning_effort` set to `none`, both produced visible replies without a detected loop. The short reply finished naturally and the 32K reply reached the 4,096-token limit. The table keeps the original results.
-
-</details>
+The run used fitted BFP4 experts and decode projections, a fitted DSpark predictor, low reasoning effort and temperature 1. **The fitted weights are pending release.** The [quick start](#start-the-server) works with the original checkpoint today. Its default settings and performance can differ. The [earlier matrix](https://www.localmaxxing.com/en/inference-benchmarks/cmxxitnf200flmn01z7gnfbud) covers the original checkpoint on [the previous runtime](https://github.com/jannisai/inkling-2-mini-p150/tree/98404efef1023c1c7c08a03968962f19fc5c3c7a).
 
 ## Serving profiles
 
@@ -67,6 +32,8 @@ The short and 32K prompts still looped when we allowed normal stopping. With `re
 | `vision` | 262,144 | Up to 16 | Text and images | 4,096 |
 
 **Capacity is shared.** Prompt and generated tokens both count. One long conversation can occupy the whole pool. Sixteen requests with 32K tokens each fit in the text pool with room to generate. The runtime caches keys and values during each request. Reuse of common prefixes across requests is disabled.
+
+If you already have fitted expert and QKV tensors, see [Loading fitted BFP4 weights](BFP4_PACK.md) for the optional text profile flag.
 
 ## What you need
 
@@ -106,7 +73,21 @@ curl -fsS http://127.0.0.1:8100/v1/chat/completions \
   }'
 ```
 
-Use `reasoning_effort` to control thinking. The chat template accepts `none`, `minimal`, `low`, `medium`, `high` and `xhigh`. Omission selects high effort. For tool calls, send OpenAI-style `tools` with `tool_choice` set to `auto`. The client decides which calls to execute.
+Use `reasoning_effort` to control thinking. The chat template accepts `none`, `minimal`, `low`, `medium`, `high` and `xhigh`. By default the template selects high effort. Use `--default-effort low` to change the server default. For tool calls, send OpenAI-style `tools` with `tool_choice` set to `auto`. The client decides which calls to execute.
+
+### Sample from the full vocabulary
+
+To try the text sampler with the original checkpoint, stop the existing container and start the server with the following options.
+
+```bash
+docker stop -t 60 inkling-2-mini-p150
+python3 run.py --default-effort low --sample-defaults --sample-target propose \
+  --sample-raw fast --sample-pair enable --detach
+```
+
+Omit `temperature` in the request or set it to `1`. The example above that sets `temperature` to `0` still requests greedy generation. The server defaults here are `top_p=1`, `top_k=0`, `min_p=0` and no penalties. [Eligible requests](tt/sample_target.py) use speculative decoding. For a single client, DSpark can propose either of its top two candidates. The target model still samples across its full vocabulary. Other sampling settings can take a different path.
+
+This mode leaves repetition filtering off. A response can still repeat, finish without a visible answer or use its token allowance on reasoning. Set the output limit to suit the task. For the fitted weights and the exact matrix command, see [Benchmark setup](BENCHMARK.md#server).
 
 ### Bring your own checkpoint directory
 
@@ -156,35 +137,14 @@ The test builds a document with three independently labelled six-digit codes nea
 
 **P150a release check.** With the original checkpoint and the default seed, the text server recovered all three codes at 8,192, 65,504 and 1,048,544 input tokens. The largest HTTP request took 569 seconds from submission to the complete answer, excluding tokenization. The same process passed the 16-client smoke test before and after the long run. This checks retrieval on one synthetic document.
 
-<details>
-<summary>Reproduce the matrix</summary>
-
-Start the [default text server](#start-the-server). In a separate directory, run the same [llm-inference-bench 0.7.7](https://github.com/local-inference-lab/llm-inference-bench/tree/c71ec1f2b34a4f1c8f702f1750ccd70da0e389e2) client. Allow about two hours on an otherwise idle card.
-
-```bash
-git clone --branch v0.7.7 --depth 1 https://github.com/local-inference-lab/llm-inference-bench.git
-cd llm-inference-bench
-python3 -m venv .venv
-.venv/bin/python -m pip install httpx==0.28.1 rich==14.2.0 psutil==7.2.2
-.venv/bin/python llm_decode_bench.py \
-  --host http://127.0.0.1:8100 --model thinkingmachines/Inkling-2-Mini \
-  --contexts 0,4k,16k,32k,56k,64k,120k,128k,248k,256k,504k,512k,1016k \
-  --prefill-contexts 4k,8k,16k,32k,56k,64k,120k,128k,248k,256k,504k,512k,1016k \
-  --concurrency 1,2,4,8,16 --kv-budget 1048576 --max-tokens 8192 \
-  --duration 30 --cell-warmup-timeout-seconds 3600 \
-  --display-mode plain --output matrix.bench.json --no-resume
-```
-
-The client measures prefill through 128K. It reserves 8,192 output tokens per request when checking capacity. Each run adds a new ID to the long prompts, so responses and draft acceptance can vary.
-
-</details>
+For the December 23 measurements, see the [performance tables, launch command and benchmark client](BENCHMARK.md).
 
 ## Runtime
 
 - [run.py](run.py) selects the shared [P150 settings](release/p150.env) and the [text](release/text.env) or [vision](release/vision.env) profile. [release/serve.sh](release/serve.sh) starts vLLM.
 - [tt/generator_vllm.py](tt/generator_vllm.py) connects scheduling, cache allocation, prefill and decode. [tt/model.py](tt/model.py) executes the looped model.
 - [tt/kernels](tt/kernels/) contains the device programs and launchers. [Banded attention](tt/kernels/band_sdpa/) uses patched TTNN sources from the pinned base image.
-- [tt/weights.py](tt/weights.py) reads the published checkpoint. It converts the experts to Tenstorrent BFP4 on load. The [draft shortlist](release/shortlist.py) comes from the checkpoint tokenizer. The target model verifies proposals against its full vocabulary.
+- [tt/weights.py](tt/weights.py) reads the published checkpoint. It converts the experts to Tenstorrent BFP4 on load. The default [draft shortlist](release/shortlist.py) comes from the checkpoint tokenizer. The [standalone loader](BFP4_PACK.md) also accepts prepacked expert and decode weights and a separate fitted predictor. The target model verifies proposals against its full vocabulary.
 
 ## Development
 
@@ -203,4 +163,4 @@ To stop the server, run `docker stop -t 60 inkling-2-mini-p150`. For a clean ker
 
 ## License
 
-Original project code is available under the [MIT license](LICENSE). Upstream materials and files with separate license identifiers retain their own terms. See [NOTICE](NOTICE), [third-party licenses](licenses/) and [kernel design references](tt/kernels/SOURCE_NOTES.md). Model weights are obtained directly from the publisher.
+Original project code is available under the [MIT license](LICENSE). Upstream materials and files with separate license identifiers retain their own terms. See [NOTICE](NOTICE), [third-party licenses](licenses/) and [kernel design references](tt/kernels/SOURCE_NOTES.md). The quick start obtains model weights directly from the publisher.

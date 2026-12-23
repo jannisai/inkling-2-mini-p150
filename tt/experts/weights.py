@@ -47,13 +47,19 @@ class ExpertWeights:
         self.burst = False
         self.weight_dtype = weight_dtype
         self.E, self.D, self.F = E, D, F
-        gu = sd("experts.gate_up_proj").transpose(1, 2).contiguous()                      # [E, D, 2F]
-        dn = sd("experts.down_proj").transpose(1, 2).contiguous()                         # [E, F, D]
-        assert gu.shape == (E, D, 2 * F) and dn.shape == (E, F, D), (gu.shape, dn.shape)
-        self.gate_up = ttnn.as_tensor(gu.unsqueeze(0), device=mesh_device, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT,
-                                      memory_config=dram, cache_file_name=get_cache_file_name(tensor_cache_path, f"{prefix}_gate_up_{weight_dtype}"))
-        self.down = ttnn.as_tensor(dn.unsqueeze(0), device=mesh_device, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT,
-                                   memory_config=dram, cache_file_name=get_cache_file_name(tensor_cache_path, f"{prefix}_down_{weight_dtype}"))
+        packed = state_dict.get(f"{prefix}._bfp4_layer" if prefix else "_bfp4_layer")
+        if packed is not None:
+            pack, layer = packed
+            self.gate_up = pack.expert(layer, "gate_up", (1, E, D, 2 * F), mesh_device, weight_dtype)
+            self.down = pack.expert(layer, "down", (1, E, F, D), mesh_device, weight_dtype)
+        else:
+            gu = sd("experts.gate_up_proj").transpose(1, 2).contiguous()                      # [E, D, 2F]
+            dn = sd("experts.down_proj").transpose(1, 2).contiguous()                         # [E, F, D]
+            assert gu.shape == (E, D, 2 * F) and dn.shape == (E, F, D), (gu.shape, dn.shape)
+            self.gate_up = ttnn.as_tensor(gu.unsqueeze(0), device=mesh_device, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT,
+                                          memory_config=dram, cache_file_name=get_cache_file_name(tensor_cache_path, f"{prefix}_gate_up_{weight_dtype}"))
+            self.down = ttnn.as_tensor(dn.unsqueeze(0), device=mesh_device, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT,
+                                       memory_config=dram, cache_file_name=get_cache_file_name(tensor_cache_path, f"{prefix}_down_{weight_dtype}"))
         use_burst = weight_dtype == ttnn.bfloat8_b or (
             weight_dtype == ttnn.bfloat4_b and os.getenv("INKLING_COMPACT_EXPERT_BURST") == "1")
         if (os.getenv("INKLING_DECODE_EXPERT_BURST") == "1" and use_burst

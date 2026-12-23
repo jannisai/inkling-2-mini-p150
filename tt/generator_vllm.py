@@ -767,7 +767,9 @@ class InklingForCausalLM(*_BASES):
         """
         from .prefill_buckets import pooled_bands
         from .kernels.band_sdpa.page_map import device_map
-        plan = pooled_bands(args.prefill_buckets, args.max_seq_len, args.text_config.log_scaling_n_floor)
+        plan = pooled_bands(
+            args.prefill_buckets, args.max_seq_len, args.text_config.log_scaling_n_floor,
+            segmented=int(os.getenv("INKLING_PREFILL_SUM_BLOCKS","0")) > 0)
         if not plan:
             return
         model = self._streams.slots[0]

@@ -37,6 +37,24 @@ def final_rows(spec, rows, read):
     if engine.tail is not None:
         # Near the end of the context there may be no room for a padded block.
         return torch.stack([read(engine.tail[i][-1]).reshape(-1, 2304)[0] for i in slots])
+    # The pooled single-stream verifier writes to its own tap storage.
+    # This can also happen for physical slot zero on the first mixed
+    # step after another request joins. The packed tap from the prior
+    # step or the provisional narrow verification is then stale.
+    solo = getattr(engine, "solo", None)
+    if solo is not None and solo.pending:
+        if 0 not in slots:
+            raise RuntimeError("Missing physical slot zero for pending solo verification")
+        anchor = read(solo.taps[-1]).reshape(-1, 2304)[0]
+        if rows == 1:
+            return anchor.unsqueeze(0)
+        packed = read(engine.taps[-1]).reshape(engine.batch, engine.width, 2304)
+        # Advanced indexing gives us a copy in request order.
+        result = packed[slots, 0, :]
+        result[slots.index(0)] = anchor
+        return result
+    if getattr(engine, "verified_slots", None) == 0:
+        raise RuntimeError("No current verification taps for the sampled request")
     hidden = read(engine.taps[-1]).reshape(engine.batch, engine.width, 2304)
     return hidden[slots, 0, :]
 
@@ -46,6 +64,14 @@ def anchor_logits(adapter, rows):
     import ttnn
 
     model = adapter.model[0]
+    if getattr(model,"sample_lookup",None) is not None:
+        from .target_words import anchor_targets
+        result = anchor_targets(adapter._spec, rows)
+        import os
+        if os.getenv("INKLING_SAMPLE_RAW") != "audit":
+            return adapter._vllm_width(result)
+    else:
+        result = None
     hidden = final_rows(adapter._spec, rows, ttnn.to_torch)
     x = ttnn.from_torch(
         hidden.contiguous().view(1, 1, rows, 2304),
@@ -54,6 +80,11 @@ def anchor_logits(adapter, rows):
         device=model.mesh_device,
     )
     scores = ttnn.to_torch(model._head(x, row_major=True)).float()
+    if result is not None:
+        import torch
+        if not result.view(torch.int32).equal(scores.reshape(rows, 1, -1).view(torch.int32)):
+            raise RuntimeError("Fallback target probabilities differ")
+        return adapter._vllm_width(result)
     return adapter._vllm_width(scores.reshape(rows, 1, -1))
 
 
@@ -86,6 +117,10 @@ def install(runner_cls):
     if getattr(walk, "_inkling_sampled", False):
         return False
     note = runner_cls._note_unspeculable_verify_rows
+    import os
+    reserve = os.getenv("INKLING_ANSWER_RESERVE") == "1"
+    if reserve:
+        from .answer_reserve import apply as reserve_output
 
     def active(runner):
         return hasattr(runner.model, "inkling_anchor_logits") and runner.model._spec is not None
@@ -104,15 +139,21 @@ def install(runner_cls):
         if not active(self):
             return committed, counts
         host = [i for i, r in enumerate(model_input.row_req_ids) if not self._request_is_speculable(r)]
-        if not host:
-            return committed, counts
-        result = sample_anchors(self, model_input, committed, counts, host)
-        if not getattr(self, "_inkling_sampling_reported", False):
+        result = (committed, counts)
+        if host:
+            result = sample_anchors(self, model_input, committed, counts, host)
+        if host and not getattr(self, "_inkling_sampling_reported", False):
             print("[inkling] MTP using vLLM host sampler for undrafted requests", flush=True)
             self._inkling_sampling_reported = True
+        if reserve:
+            result = reserve_output(self, model_input, *result)
         return result
 
     accept._inkling_sampled = True
     runner_cls._note_unspeculable_verify_rows = verify_rows
     runner_cls.walk_spec_acceptance = accept
+    mode = os.getenv("INKLING_SAMPLE_TARGET", "")
+    if mode:
+        from .sample_target import install as target_sampling
+        target_sampling(runner_cls, mode)
     return True

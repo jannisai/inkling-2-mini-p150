@@ -1,4 +1,5 @@
 FROM ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:ced81fe088766cb7aab8a609c47904bc40cbdbad3624c739000c4cf801335b74
+LABEL io.jannisai.inkling.weight-pack="inkling-p150-bfp4-v1"
 ENV MESH_DEVICE=P150 ARCH_NAME=blackhole VLLM_PLUGINS=tt,tt_model_registry EXTRA_MODELS_DIR=/opt/inkling/bundles
 COPY --chown=container_app_user:container_app_user tt/ /home/container_app_user/tt-metal/models/demos/inkling/tt/
 ARG INKLING_BUILD_BAND_SDPA=1
@@ -19,6 +20,8 @@ RUN file=src/vllm_tt_plugin/platform.py && \
 ARG INKLING_BUILD_BFP4_PHASE02=1
 RUN if [ "$INKLING_BUILD_BFP4_PHASE02" = 1 ]; then \
     python3 "$TT_METAL_HOME/models/demos/inkling/tt/kernels/bh_phase.py" "$TT_METAL_HOME"; fi
+RUN cd "$TT_METAL_HOME/models/demos/inkling/tt" && \
+    c++ -std=c++17 -O3 -fPIC -shared target_cdf.cpp -o _target_cdf.so
 COPY --chown=container_app_user:container_app_user release/shortlist.py /opt/inkling/shortlist.py
 COPY --chown=container_app_user:container_app_user LICENSE NOTICE /opt/inkling/
 COPY --chown=container_app_user:container_app_user licenses/ /opt/inkling/licenses/

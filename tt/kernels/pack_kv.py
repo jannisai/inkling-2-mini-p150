@@ -28,9 +28,12 @@ def work_split(capacity, lengths):
 
 def launch(groups):
     import ttnn
+    import os
     from .worker_grid import routed_worker_ranges
     from .kv_tiles import _accessor, tile_bytes
 
+    setting = os.getenv('INKLING_KV_DECODE_ROUND', 'stock')
+    form={'stock':0, 'peak':1, 'best':2}[setting]
     k0, v0, first = groups[0]
     if any(t.dtype not in (ttnn.bfloat8_b, ttnn.bfloat4_b) for t in (k0, v0)):
         return False
@@ -51,8 +54,9 @@ def launch(groups):
                 i = len(coords)
                 c = ttnn.CoreCoord(i % grid.x, i // grid.x)
                 coords.append(c)
-                pack.append((c, [kind]))
-                read.append((c, [kind, len(rows), lo, hi - lo, *addrs]))
+                method = form if cache.dtype == ttnn.bfloat4_b else 0
+                pack.append((c, [kind,method]))
+                read.append((c, [kind, len(rows), lo, hi - lo, *addrs, method]))
                 write.append((c, [kind, cache.buffer_address(), len(rows), lo, hi - lo]))
     cores = routed_worker_ranges(coords, True)
 

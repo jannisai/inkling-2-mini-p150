@@ -196,6 +196,8 @@ def greedy_rows(logits, cap, *, token_map=None, margin=False, correction=None, o
     defines, extra, tensors = [("ROW_IDS", "1")], [], [logits, out]
     if margin:
         defines.append(("DRAFT_MARGIN", "1"))
+        if os.getenv("INKLING_SAMPLE_PAIR"):
+            defines.append(("DRAFT_PAIR", "1"))
     if token_map is not None:
         if (width % 16 or tuple(token_map.shape) != (width//16, 16)
                 or token_map.dtype != ttnn.uint32 or token_map.layout != ttnn.ROW_MAJOR_LAYOUT

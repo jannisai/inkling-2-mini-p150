@@ -34,10 +34,27 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(5);
     cb_reserve_back(0,kt);
     const uint32_t dst = get_write_ptr(0);
+#ifdef GENERATED_MASK
+    // The existing 64-byte target input row has 13 spare words. Read it
+    // concurrently with the activation, without changing the trace inputs.
+    constexpr auto mask_acc = TensorAccessorArgs<yacc.next_compile_time_args_offset()>();
+    const auto controls = TensorAccessor(mask_acc, get_arg_val<uint32_t>(22), 64);
+    const auto first_row = get_arg_val<uint32_t>(23);
+    cb_reserve_back(4, 1);
+    const uint32_t masks = get_write_ptr(4);
+    for (uint32_t r=0; r<m; ++r)
+        noc_async_read(controls.get_noc_addr(first_row+r), masks+r*64, 64);
+#endif
     for (uint32_t k = 0; k < kt; ++k)
         noc_async_read_tile(k, x, dst + k*2048);
     noc_async_read_barrier();
     cb_push_back(0,kt);
+#ifdef GENERATED_MASK
+    invalidate_l1_cache();
+    const auto* ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(masks);
+    uint32_t lengths[m];
+    for(uint32_t r=0; r<m; ++r) lengths[r] = ids[16*r+3];
+#endif
     uint32_t val[m]={}, idx[m]={};
     for (uint32_t t=0; t<n; ++t, col+=step) {
         cb_wait_front(2,strip);
@@ -60,6 +77,15 @@ void kernel_main() {
                         // Positive raw magnitude upper-bounds its rank offset. A
                         // negative input never beats a zero or positive winner.
                         if (int32_t(bits ^ 32768u)<=floor) continue;
+#ifdef GENERATED_MASK
+                        // Only a token which could set a new maximum needs a lookup.
+                        if (lengths[r]) {
+                            bool excluded = false;
+                            for(uint32_t p=0; p<lengths[r] && p<12; ++p)
+                                if (ids[16*r+4+p] == begin+k) { excluded = true; break; }
+                            if (excluded) continue;
+                        }
+#endif
                         const uint32_t q=score(bits);
                         if (q>win) { win=q; at=begin+k; floor=win>=32768 ? int32_t(win) : -1; }
                     }

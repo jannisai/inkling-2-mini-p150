@@ -48,7 +48,7 @@ class PackedVerifierInputs:
         cb = ttnn.CBDescriptor(total_size=256,core_ranges=cores,format_descriptors=[fmt])
         self.program = ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb])
 
-    def submit(self, values):
+    def submit(self, values, forbidden=None):
         if len(values) != self.n:
             raise ValueError("One token and position required per target row")
         # On paused rows the sliding window advances into its free space,
@@ -56,6 +56,17 @@ class PackedVerifierInputs:
         # the same absolute position for both.
         source = torch.tensor([[int(v[0]), int(v[1]), int(v[2] if len(v) == 3 else v[1])] + [0]*13
                                for v in values], dtype=torch.int32)
+        # The first three control words describe the original target row.
+        # The remaining 13 words hold a count and up to 12 masked token IDs.
+        if forbidden is not None:
+            if len(forbidden) != self.n:
+                raise ValueError("Missing mask rows")
+            for i, ids in enumerate(forbidden):
+                if not ids:
+                    continue
+                if len(ids) > 12 or min(ids) < 0 or max(ids) >= 199998:
+                    raise ValueError("Invalid generated-token mask")
+                source[i, 3:4+len(ids)] = torch.tensor([len(ids), *ids], dtype=torch.int32)
         host = ttnn.from_torch(source, dtype=ttnn.int32,layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.control)
 

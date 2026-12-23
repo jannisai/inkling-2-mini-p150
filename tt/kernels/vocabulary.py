@@ -57,7 +57,7 @@ def pack(device, table):
     return MixedHead(width, (partition(primary, "bfp8"), partition(rest, cold)))
 
 
-def project(x, weight, width, config, *, select=None):
+def project(x, weight, width, config, *, select=None, exclude=None):
     import ttnn
 
     if (len(x.shape) != 4 or tuple(x.shape)[:2] != (1, 1) or x.shape[-1] != 2304 or
@@ -80,7 +80,7 @@ def project(x, weight, width, config, *, select=None):
     if select is not None:
         if isinstance(weight, MixedHead):
             raise ValueError("A mixed head needs a full row reduction")
-        return _best_id(x, weight, width, config, select)
+        return _best_id(x, weight, width, config, select, exclude)
 
     def tile(a):
         result = None
@@ -97,7 +97,21 @@ def project(x, weight, width, config, *, select=None):
                         for lo in range(0, rows, 32)], dim=2)
 
 
-def _tile(x, weight, width, config, *, out=None, dest=None, order=None):
+def project_words(x, weight, width, config):
+    """Emit one 64-byte page per target row and 32-word column group."""
+    import ttnn
+    rows = x.shape[2]
+    nt = (width + 31) // 32
+    if not (1 <= rows <= 32 and weight.width == nt * 32 and weight.k == 2304 and
+            weight.strip == _STRIP and weight.banks == _BANKS and x.dtype == ttnn.bfloat16
+            and x.layout == ttnn.TILE_LAYOUT and x.memory_config() == ttnn.DRAM_MEMORY_CONFIG):
+        raise ValueError("Unexpected raw target head")
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([nt * rows, 32]), ttnn.bfloat16,
+                                          ttnn.ROW_MAJOR_LAYOUT, x.device(), ttnn.DRAM_MEMORY_CONFIG)
+    return _tile(x, weight, width, config, out=out, raw=True)
+
+
+def _tile(x, weight, width, config, *, out=None, dest=None, order=None, exclude=None, raw=False):
     import ttnn
 
     device = x.device()
@@ -132,7 +146,7 @@ def _tile(x, weight, width, config, *, out=None, dest=None, order=None):
                  for c, bank, start, n in group]
         writes = [(c, [x.buffer_address(), out.buffer_address(), start * _STRIP * _BANKS + bank,
                        n, _STRIP * _BANKS]) for c, bank, start, n in group]
-        remap = []
+        remap = [("TARGET_ROW_COUNT", str(x.shape[2]))] if raw else []
         params = [kt, _STRIP, nt, *access(x), *access(out)]
         if order is not None:
             params = [kt, _STRIP, width, order.zero_plus, order.zero_minus, order.start,
@@ -140,6 +154,15 @@ def _tile(x, weight, width, config, *, out=None, dest=None, order=None):
             for _, args in writes:
                 args.extend((slot, *order.words))
                 slot += 1
+        if exclude is not None:
+            masks, offset = exclude
+            if (order is None or len(order.words) != 16 or offset < 0
+                    or masks.shape[1] != 16 or offset + x.shape[2] > masks.shape[0]):
+                raise ValueError("Invalid target mask geometry")
+            remap.append(("GENERATED_MASK", "1"))
+            params.extend(access(masks))
+            for _, args in writes:
+                args.extend((masks.buffer_address(), offset))
         if dest is not None:
             remap.append(("SCATTER_VOCAB", str(map_size(width))))
             for _, args in writes:
@@ -162,11 +185,15 @@ def _tile(x, weight, width, config, *, out=None, dest=None, order=None):
                cb(2, 3 * _STRIP, 2048, ttnn.bfloat16)]
     if order is not None:
         buffers.append(cb(3, 1, 256, ttnn.uint32))
-    ttnn.generic_op([x, w, out], ttnn.ProgramDescriptor(kernels=programs, cbs=buffers))
+    inputs = [x, w, out]
+    if exclude is not None:
+        inputs.append(exclude[0])
+        buffers.append(cb(4, 1, 64 * x.shape[2], ttnn.uint32))
+    ttnn.generic_op(inputs, ttnn.ProgramDescriptor(kernels=programs, cbs=buffers))
     return out
 
 
-def _best_id(x, weight, width, config, order):
+def _best_id(x, weight, width, config, order, exclude=None):
     """Select locally as projection tiles arrive, then take one max per row."""
     import ttnn
 
@@ -177,7 +204,7 @@ def _best_id(x, weight, width, config, order):
     device = x.device()
     partial = ttnn.allocate_tensor_on_device(ttnn.Shape([size, 64]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
                                               device, ttnn.L1_MEMORY_CONFIG)
-    _tile(x, weight, width, config, out=partial, order=order)
+    _tile(x, weight, width, config, out=partial, order=order, exclude=exclude)
     return _finish_winners(partial, n)
 
 

@@ -50,7 +50,7 @@ def compress(values):
     return ScoreOrder(int(zero[0]), int(zero[1]), start, words)
 
 
-def device_order(device, cap):
+def device_order(device, cap, observer=None):
     """Run once during loading, before the decoder records a trace."""
     import torch
     import ttnn
@@ -61,7 +61,10 @@ def device_order(device, cap):
                         layout=ttnn.TILE_LAYOUT, device=device)
     if not torch.equal(ttnn.to_torch(x).reshape(-1).view(torch.int16), raw):
         return None
-    return compress(ttnn.to_torch(apply(x, float(cap))))
+    values = ttnn.to_torch(apply(x, float(cap)))
+    if observer is not None:
+        observer(values)
+    return compress(values)
 
 
 def eligible(width, rows):

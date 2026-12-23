@@ -7,6 +7,8 @@
 /logs/
 /cache/
 *.safetensors
+*.tensorbin
+/bfp4-pack/
 *.bin
 *.pt
 *.pth

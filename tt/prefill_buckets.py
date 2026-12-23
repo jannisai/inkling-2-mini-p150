@@ -86,7 +86,7 @@ def pooled_continuations(buckets, limit):
     return partial + tuple(chunk+n for n in (1, 2, *buckets) if n <= limit-chunk)
 
 
-def pooled_bands(buckets, limit, scale_floor):
+def pooled_bands(buckets, limit, scale_floor, *, segmented=False):
     """Compile scaled and far global attention for each reachable tail size.
 
     Past the model's log-scaling floor queries and position features get
@@ -98,7 +98,10 @@ def pooled_bands(buckets, limit, scale_floor):
         raise ValueError("Invalid band warm-up geometry")
     # The packed 4K profile has at most two extra shape families.
     # Use the first reachable chunk start at or after each transition.
-    starts = sorted({((int(p) + chunk - 1)//chunk)*chunk for p in (scale_floor, 32768)})
+    # Segmented accumulation needs its own early tile geometry. At
+    # 32K and beyond the paged kernel uses a different query layout.
+    thresholds = (scale_floor, 32768, 16384) if segmented else (scale_floor, 32768)
+    starts = sorted({((int(p) + chunk - 1)//chunk)*chunk for p in thresholds})
     return tuple((start, tuple(n for n in buckets if start+n <= limit))
                  for start in starts if chunk < start and start+buckets[0] <= limit)
 

@@ -102,7 +102,8 @@ class PoolSolo:
     def _verify(self, n):
         self.controls[n].expand()
         direct = os.getenv("INKLING_TAP_DIRECT") == "1"
-        result, taps = self.verifier.evaluate(self.inputs[:n], greedy=True, split_taps=direct)
+        exclude = None if self.engine.repeat is None else (self.controls[n].control, 0)
+        result, taps = self.verifier.evaluate(self.inputs[:n], greedy=True, split_taps=direct, exclude=exclude)
         if direct or os.getenv("INKLING_TAP_COPY") == "1":
             from .kernels.tap_copy import copy_prefix
             if copy_prefix(taps, self.taps, n, self.width):
@@ -191,7 +192,10 @@ class PoolSolo:
         padded = [*ids, *([0]*(n-len(ids)))]
         if (host := getattr(self.engine.model, "host_embed", None)) is not None:
             padded = host.verify_rows(padded)
-        self.controls[n].submit([(token, pos+j) for j, token in enumerate(padded)])
+        forbidden = None
+        if self.engine.repeat is not None:
+            forbidden = self.engine.repeat[0].preview(ids) + [()] * (n - len(ids))
+        self.controls[n].submit([(token, pos+j) for j, token in enumerate(padded)], forbidden)
         key = solo_trace(pos, n, self.long_at, self.pair_widths)
         if self.min_hit and len(ids) == 1 and key == "solo":
             key = "solo-anchor"
@@ -213,6 +217,10 @@ class PoolSolo:
 
         result = self.engine._run((key, n), eager)
         self.pending = n
+        if getattr(self.engine.model, "sample_lookup", None) is not None:
+            from .target_words import ingest
+            rows = ingest(self.engine, [ttnn.to_torch(result)], 0, n)
+            return rows[:len(ids), 0].tolist()
         return ttnn.to_torch(result)[:len(ids), 0].long().tolist()
 
     def advance(self, keep, anchor, *, propose):
@@ -247,25 +255,28 @@ class PoolSolo:
         if partial:
             # Never read a later ID or margin until this step's second
             # trace has written it. The table is reused across requests.
-            choices = ttnn.to_torch(result.table)[:min(3, limit), :3].tolist()
+            choices = ttnn.to_torch(result.table)[:min(3, limit), :4].tolist()
         elif isinstance(result, (tuple, list)):
-            choices = [ttnn.to_torch(x).reshape(-1).tolist()[:3] for x in result[:limit]]
+            choices = [ttnn.to_torch(x).reshape(-1).tolist()[:4] for x in result[:limit]]
         else:
-            choices = ttnn.to_torch(result)[:limit, :3].tolist()
-        scores = [struct.unpack("<ff", struct.pack("<II", hi, lo)) for _, hi, lo in choices]
+            choices = ttnn.to_torch(result)[:limit, :4].tolist()
+        scores = [struct.unpack("<ff", struct.pack("<II", hi, lo)) for _, hi, lo, *_ in choices]
         if self.policy in ("peak", "staged"):
             from .pool_offer import peak_prefix, try_extension, keep_extension
             threshold = self.min_hit if solo_trace(pos, 2, self.long_at, self.pair_widths) == "solo" else 0.
             count, survival = peak_prefix(scores, min_hit=threshold)
             if partial and try_extension(count, survival, limit):
                 extra = e._run(("solo-more", mode), lambda: d.finish_proposals(result))
-                later = ttnn.to_torch(extra)[3:7, :3].tolist()
-                more = [struct.unpack("<ff", struct.pack("<II", hi, lo)) for _, hi, lo in later]
+                later = ttnn.to_torch(extra)[3:7, :4].tolist()
+                more = [struct.unpack("<ff", struct.pack("<II", hi, lo)) for _, hi, lo, *_ in later]
                 if keep_extension(survival, more):
                     choices.extend(later)
                     count = 7
         else:
             count = self.proposal_count([hi - lo for hi, lo in scores])
+        if os.getenv("INKLING_SAMPLE_PAIR"):
+            e.paired_offer = [(a, b, *struct.unpack("<ff", struct.pack("<II", hi, lo)))
+                              for a, hi, lo, b in choices[:count]]
         return [int(row[0]) for row in choices[:count]]
 
     def proposal_count(self, margins):

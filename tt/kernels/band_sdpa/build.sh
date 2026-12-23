@@ -27,6 +27,8 @@ patch -s --fuzz=0 -d "$out/decode_far" -p0 < "$here/decode_far_mask.patch"
 for source in "$out"/{reader.cpp,compute.cpp,stream.hpp,prompt_writer.cpp} "$out"/{decode,decode_far}/*.cpp; do
     sed -i '1i// Modified for Inkling on P150. See tt/kernels/band_sdpa and NOTICE.' "$source"
 done
+# Apply the segmented BF16 reduction to the modified upstream stream.
+patch -s --fuzz=0 -d "$out" -p0 < "$here/segment.patch"
 cd "$TT_METAL_HOME"
 incs=(-Ibuild_Release/include/tracy -Ittnn/cpp -Ittnn/api -Itt_metal/api -Itt_metal -I. -Ibuild_Release/include -Ibuild_Release/include/tt-metalium -I/usr/include/python3.10)
 for inc in .cpmcache/reflect/* .cpmcache/nanobind/*/include .cpmcache/*/*/include; do incs+=(-I"$inc"); done
